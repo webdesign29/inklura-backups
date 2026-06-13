@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<ruleset name="inklura-backups">
+	<description>Coding standards for inklura-backups.</description>
+
+	<file>inklura-backups.php</file>
+	<file>uninstall.php</file>
+	<file>src</file>
+
+	<arg name="extensions" value="php"/>
+	<arg name="colors"/>
+	<arg value="sp"/>
+
+	<config name="testVersion" value="7.4-"/>
+	<config name="minimum_wp_version" value="5.8"/>
+
+	<rule ref="WordPress">
+		<!-- Backup reads/writes go straight to the filesystem by design. -->
+		<exclude name="WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents"/>
+		<exclude name="WordPress.WP.AlternativeFunctions.file_system_operations_fopen"/>
+		<exclude name="WordPress.WP.AlternativeFunctions.file_system_operations_readfile"/>
+	</rule>
+
+	<rule ref="PHPCompatibilityWP"/>
+
+	<rule ref="WordPress.NamingConventions.PrefixAllGlobals">
+		<properties>
+			<property name="prefixes" type="array">
+				<element value="inklura"/>
+				<element value="Inklura\Backups"/>
+				<element value="INKLURA_BACKUPS"/>
+			</property>
+		</properties>
+	</rule>
+</ruleset>

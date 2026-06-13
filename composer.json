@@ -1,0 +1,37 @@
+{
+	"name": "webdesign29/inklura-backups",
+	"description": "Scheduled and on-demand WordPress content backups: a WXR export of posts & pages plus an uploads-directory manifest, written to a protected folder, with retention pruning, an admin UI, and multisite-safe per-blog backups.",
+	"type": "wordpress-plugin",
+	"license": "GPL-2.0-or-later",
+	"keywords": ["wordpress", "backup", "export", "wxr", "multisite", "inklura"],
+	"homepage": "https://github.com/webdesign29/inklura-backups",
+	"authors": [
+		{
+			"name": "webdesign29",
+			"homepage": "https://inklura.fr"
+		}
+	],
+	"require": {
+		"php": ">=7.4"
+	},
+	"require-dev": {
+		"squizlabs/php_codesniffer": "^3.9",
+		"wp-coding-standards/wpcs": "^3.0",
+		"phpcompatibility/phpcompatibility-wp": "^2.1"
+	},
+	"autoload": {
+		"psr-4": {
+			"Inklura\\Backups\\": "src/"
+		}
+	},
+	"scripts": {
+		"lint": "find . -path ./vendor -prune -o -name '*.php' -print0 | xargs -0 -n1 php -l",
+		"phpcs": "phpcs",
+		"phpcbf": "phpcbf"
+	},
+	"config": {
+		"allow-plugins": {
+			"dealerdirect/phpcodesniffer-composer-installer": true
+		}
+	}
+}
