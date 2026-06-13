@@ -11,7 +11,14 @@
  *     include_posts => bool,
  *     include_pages => bool,
  *     include_media_manifest => bool,
- *     use_queue  => bool,   // offload heavy export to bext queue if reachable
+ *     use_queue  => bool,    // offload heavy export to bext queue if reachable
+ *     zip_archive      => bool,   // also package each backup as a single .zip
+ *     zip_include_uploads => bool, // include actual upload files in the .zip
+ *     zip_max_file_mb  => int,    // skip individual upload files larger than this
+ *     zip_max_total_mb => int,    // stop adding uploads once the archive exceeds this
+ *     uploads_exclude  => string, // newline-separated glob patterns to skip
+ *     notify_enabled   => bool,   // email on backup completion (success/fail)
+ *     notify_email     => string, // recipient (empty => site admin email)
  *   )
  *
  * @package Inklura\Backups
@@ -42,6 +49,13 @@ class Settings {
 			'include_pages'          => true,
 			'include_media_manifest' => true,
 			'use_queue'              => false,
+			'zip_archive'            => true,
+			'zip_include_uploads'    => false,
+			'zip_max_file_mb'        => 64,
+			'zip_max_total_mb'       => 512,
+			'uploads_exclude'        => '',
+			'notify_enabled'         => false,
+			'notify_email'           => '',
 		);
 	}
 
@@ -133,6 +147,103 @@ class Settings {
 		return (bool) $this->get( 'use_queue', false );
 	}
 
+	public function zip_archive(): bool {
+		return (bool) $this->get( 'zip_archive', true );
+	}
+
+	public function zip_include_uploads(): bool {
+		return (bool) $this->get( 'zip_include_uploads', false );
+	}
+
+	/** Per-file upload size cap, in bytes (0 = unlimited). */
+	public function zip_max_file_bytes(): int {
+		$mb = (int) $this->get( 'zip_max_file_mb', 64 );
+		return $mb > 0 ? $mb * 1024 * 1024 : 0;
+	}
+
+	/** Total archive size cap for uploads, in bytes (0 = unlimited). */
+	public function zip_max_total_bytes(): int {
+		$mb = (int) $this->get( 'zip_max_total_mb', 512 );
+		return $mb > 0 ? $mb * 1024 * 1024 : 0;
+	}
+
+	/**
+	 * Raw, newline-separated uploads-exclude patterns as a trimmed array of
+	 * non-empty glob patterns.
+	 *
+	 * @return string[]
+	 */
+	public function uploads_exclude_patterns(): array {
+		$raw = (string) $this->get( 'uploads_exclude', '' );
+		return self::parse_patterns( $raw );
+	}
+
+	public function notify_enabled(): bool {
+		return (bool) $this->get( 'notify_enabled', false );
+	}
+
+	/**
+	 * Notification recipient. Falls back to the site admin email when unset.
+	 *
+	 * @return string
+	 */
+	public function notify_email(): string {
+		$email = (string) $this->get( 'notify_email', '' );
+		if ( '' === $email && function_exists( 'get_option' ) ) {
+			$email = (string) get_option( 'admin_email', '' );
+		}
+		return $email;
+	}
+
+	/**
+	 * Split a newline-separated pattern blob into trimmed, non-empty patterns.
+	 * Pure helper so it can be unit-tested and reused by the matcher.
+	 *
+	 * @param string $raw Newline-separated patterns.
+	 * @return string[]
+	 */
+	public static function parse_patterns( string $raw ): array {
+		$lines = preg_split( '/\r\n|\r|\n/', $raw );
+		$out   = array();
+		if ( is_array( $lines ) ) {
+			foreach ( $lines as $line ) {
+				$line = trim( $line );
+				if ( '' !== $line ) {
+					$out[] = $line;
+				}
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * True if a forward-slashed relative path matches any of the given glob
+	 * patterns. Patterns without a slash match against the path's basename too,
+	 * so "*.log" matches "a/b/c.log". Pure + WP-free for unit testing.
+	 *
+	 * @param string   $relpath  Forward-slashed relative path.
+	 * @param string[] $patterns Glob patterns.
+	 * @return bool
+	 */
+	public static function path_excluded( string $relpath, array $patterns ): bool {
+		$relpath  = str_replace( '\\', '/', $relpath );
+		$basename = basename( $relpath );
+		foreach ( $patterns as $pattern ) {
+			$pattern = str_replace( '\\', '/', (string) $pattern );
+			if ( '' === $pattern ) {
+				continue;
+			}
+			if ( fnmatch( $pattern, $relpath, FNM_PATHNAME ) ) {
+				return true;
+			}
+			// A slash-less pattern also matches the basename (e.g. "*.log").
+			if ( false === strpos( $pattern, '/' ) && fnmatch( $pattern, $basename ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/**
 	 * Post types to export, derived from the include_* toggles.
 	 *
@@ -196,22 +307,70 @@ class Settings {
 		}
 
 		if ( isset( $raw['retention'] ) ) {
-			$n               = (int) $raw['retention'];
-			if ( $n < 1 ) {
-				$n = 1;
-			}
-			if ( $n > 365 ) {
-				$n = 365;
-			}
-			$out['retention'] = $n;
+			$out['retention'] = self::clamp_int( $raw['retention'], 1, 365, 7 );
 		}
 
-		foreach ( array( 'include_posts', 'include_pages', 'include_media_manifest', 'use_queue' ) as $flag ) {
+		if ( isset( $raw['zip_max_file_mb'] ) ) {
+			// 0 = unlimited; otherwise 1..4096 MB.
+			$out['zip_max_file_mb'] = self::clamp_int( $raw['zip_max_file_mb'], 0, 4096, 64 );
+		}
+
+		if ( isset( $raw['zip_max_total_mb'] ) ) {
+			$out['zip_max_total_mb'] = self::clamp_int( $raw['zip_max_total_mb'], 0, 51200, 512 );
+		}
+
+		if ( array_key_exists( 'uploads_exclude', $raw ) ) {
+			// Re-join the parsed (trimmed, non-empty) patterns for a normalized blob.
+			$out['uploads_exclude'] = implode( "\n", self::parse_patterns( (string) $raw['uploads_exclude'] ) );
+		}
+
+		if ( array_key_exists( 'notify_email', $raw ) ) {
+			$email = (string) $raw['notify_email'];
+			if ( function_exists( 'sanitize_email' ) ) {
+				$email = sanitize_email( $email );
+			}
+			// Keep only a plausible address; otherwise blank (=> admin email).
+			$out['notify_email'] = ( '' !== $email && false !== strpos( $email, '@' ) ) ? $email : '';
+		}
+
+		foreach ( array(
+			'include_posts',
+			'include_pages',
+			'include_media_manifest',
+			'use_queue',
+			'zip_archive',
+			'zip_include_uploads',
+			'notify_enabled',
+		) as $flag ) {
 			if ( array_key_exists( $flag, $raw ) ) {
 				$out[ $flag ] = (bool) $raw[ $flag ];
 			}
 		}
 
 		return $out;
+	}
+
+	/**
+	 * Clamp a value to an integer in [min, max], using $fallback for non-numeric
+	 * input. Pure helper.
+	 *
+	 * @param mixed $value    Raw value.
+	 * @param int   $min      Lower bound.
+	 * @param int   $max      Upper bound.
+	 * @param int   $fallback Used when $value isn't numeric.
+	 * @return int
+	 */
+	public static function clamp_int( $value, int $min, int $max, int $fallback ): int {
+		if ( ! is_numeric( $value ) ) {
+			$value = $fallback;
+		}
+		$n = (int) $value;
+		if ( $n < $min ) {
+			$n = $min;
+		}
+		if ( $n > $max ) {
+			$n = $max;
+		}
+		return $n;
 	}
 }

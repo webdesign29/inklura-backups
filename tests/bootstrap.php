@@ -135,6 +135,34 @@ if ( ! function_exists( 'get_option' ) ) {
 	function wp_json_encode( $v ) {
 		return json_encode( $v );
 	}
+	function sanitize_email( $s ) {
+		$s = trim( (string) $s );
+		// Mimic WP: strip characters not allowed in an email address.
+		return preg_replace( '/[^a-zA-Z0-9.!#$%&\'*+\/=?^_`{|}~@\-]/', '', $s );
+	}
+	function sanitize_textarea_field( $s ) {
+		// Keep newlines (unlike sanitize_text_field), strip tabs/CR.
+		return trim( str_replace( array( "\r", "\t" ), array( "\n", ' ' ), (string) $s ) );
+	}
+	function size_format( $bytes, $decimals = 0 ) {
+		$bytes = (int) $bytes;
+		$units = array( 'B', 'KB', 'MB', 'GB', 'TB' );
+		$i     = 0;
+		$n     = (float) $bytes;
+		while ( $n >= 1024 && $i < count( $units ) - 1 ) {
+			$n /= 1024;
+			++$i;
+		}
+		return round( $n, (int) $decimals ) . ' ' . $units[ $i ];
+	}
+	function get_bloginfo( $key = 'name' ) {
+		$map = array(
+			'name'        => 'Test Site',
+			'description' => '',
+			'language'    => 'en-US',
+		);
+		return $map[ $key ] ?? '';
+	}
 
 	// --- filesystem helpers used by Store ---
 	function wp_mkdir_p( $dir ) {
@@ -152,5 +180,40 @@ if ( ! function_exists( 'get_option' ) ) {
 	}
 	function current_time( $type ) {
 		return 'timestamp' === $type ? time() : gmdate( 'Y-m-d H:i:s' );
+	}
+
+	// --- escaping (just enough for the WXR builder / output) ---
+	function esc_html( $s ) {
+		return htmlspecialchars( (string) $s, ENT_QUOTES, 'UTF-8' );
+	}
+	function esc_url( $s ) {
+		// Mimic esc_url's ampersand entity-encoding (good enough for XML well-formedness).
+		$s = str_replace( '&', '&#038;', (string) $s );
+		return $s;
+	}
+	function esc_attr( $s ) {
+		return htmlspecialchars( (string) $s, ENT_QUOTES, 'UTF-8' );
+	}
+	function __( $s, $d = null ) {
+		return $s;
+	}
+
+	// --- post querying (drive via $GLOBALS['_ink_posts']) ---
+	function get_posts( $args = array() ) {
+		return isset( $GLOBALS['_ink_posts'] ) ? $GLOBALS['_ink_posts'] : array();
+	}
+	function get_permalink( $post ) {
+		$id = is_object( $post ) && isset( $post->ID ) ? (int) $post->ID : 0;
+		return 'https://example.test/?p=' . $id;
+	}
+	function get_the_author_meta( $field, $id ) {
+		return 'admin';
+	}
+	function wp_count_posts( $type ) {
+		$counts = isset( $GLOBALS['_ink_counts'][ $type ] ) ? $GLOBALS['_ink_counts'][ $type ] : array();
+		return (object) array_merge(
+			array( 'publish' => 0, 'draft' => 0, 'pending' => 0, 'private' => 0, 'future' => 0 ),
+			$counts
+		);
 	}
 }

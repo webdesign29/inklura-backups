@@ -25,7 +25,8 @@ defined( 'ABSPATH' ) || exit;
 
 class Store {
 
-	const SUBDIR = 'inklura-backups';
+	const SUBDIR  = 'inklura-backups';
+	const ARCHIVE = 'archive.zip';
 
 	/** @var Settings */
 	private $settings;
@@ -175,6 +176,9 @@ class Store {
 	 * @return array<string,mixed>
 	 */
 	private function describe( string $name, string $path ): array {
+		$archive_path = $path . '/' . self::ARCHIVE;
+		$has_archive  = file_exists( $archive_path );
+
 		$rec = array(
 			'name'         => $name,
 			'path'         => $path,
@@ -182,6 +186,9 @@ class Store {
 			'created'      => $this->name_to_timestamp( $name ),
 			'has_content'  => file_exists( $path . '/content.xml' ),
 			'has_manifest' => file_exists( $path . '/media-manifest.json' ),
+			'has_archive'  => $has_archive,
+			'archive_size' => $has_archive ? (int) filesize( $archive_path ) : null,
+			'integrity'    => 'unknown',
 			'posts'        => null,
 			'pages'        => null,
 			'media_files'  => null,
@@ -197,6 +204,11 @@ class Store {
 				}
 				if ( isset( $meta['media_files'] ) ) {
 					$rec['media_files'] = (int) $meta['media_files'];
+				}
+				if ( isset( $meta['checksums'] ) && is_array( $meta['checksums'] ) ) {
+					// Note: meta.json itself is written last so it can't checksum
+					// itself; only content.xml / archive.zip / manifest are listed.
+					$rec['integrity'] = $this->verify_integrity( $name, $meta['checksums'] );
 				}
 				$rec['meta'] = $meta;
 			}
@@ -340,8 +352,7 @@ class Store {
 		if ( ! self::is_valid_dir_name( $name ) ) {
 			return null;
 		}
-		$allowed = array( 'content.xml', 'media-manifest.json', 'meta.json' );
-		if ( ! in_array( $filename, $allowed, true ) ) {
+		if ( ! self::is_allowed_download_file( $filename ) ) {
 			return null;
 		}
 		$path = $this->base_dir() . '/' . $name . '/' . $filename;
@@ -349,6 +360,32 @@ class Store {
 			return null;
 		}
 		return $path;
+	}
+
+	/**
+	 * Files a download handler is permitted to stream out of a backup directory.
+	 * Single source of truth, pure + testable (no filesystem, no traversal — the
+	 * list is an exact-match whitelist).
+	 *
+	 * @return string[]
+	 */
+	public static function allowed_download_files(): array {
+		return array( 'content.xml', 'media-manifest.json', 'meta.json', self::ARCHIVE );
+	}
+
+	/**
+	 * True if $filename is exactly one of the whitelisted, non-traversing backup
+	 * file names.
+	 *
+	 * @param string $filename Candidate file name.
+	 * @return bool
+	 */
+	public static function is_allowed_download_file( string $filename ): bool {
+		// Reject anything with a path separator or traversal token outright.
+		if ( '' === $filename || false !== strpos( $filename, '/' ) || false !== strpos( $filename, '\\' ) || false !== strpos( $filename, '..' ) ) {
+			return false;
+		}
+		return in_array( $filename, self::allowed_download_files(), true );
 	}
 
 	/**
@@ -401,6 +438,194 @@ class Store {
 			$stack[] = $part;
 		}
 		return $lead . implode( '/', $stack );
+	}
+
+	// ---------------------------------------------------------------------
+	// Archive (.zip) packaging + integrity
+	// ---------------------------------------------------------------------
+
+	/** True when the PHP ZipArchive extension is available. */
+	public static function zip_available(): bool {
+		return class_exists( '\ZipArchive' );
+	}
+
+	/**
+	 * Decide which entries go into the archive, applying exclude patterns and the
+	 * per-file + total size caps. Pure planning function over a candidate list, so
+	 * the cap/exclude logic is unit-testable without a real ZipArchive.
+	 *
+	 * Backup-metadata files (content.xml, *.json) are always kept and counted
+	 * toward the total but never excluded or size-capped — they're tiny and the
+	 * point of the backup. Upload files (those with an "uploads/" zip path) are
+	 * subject to exclude patterns, the per-file cap, and the running total cap.
+	 *
+	 * @param array<int,array<string,mixed>> $candidates Each: zip_path, abs, size,
+	 *                                                    is_upload (bool).
+	 * @param string[]                       $exclude    Glob patterns (upload rel paths).
+	 * @param int                            $max_file   Per-file byte cap (0 = off).
+	 * @param int                            $max_total  Total byte cap (0 = off).
+	 * @return array<string,mixed> {
+	 *     @type array<int,array<string,mixed>> $entries Kept entries (zip_path, abs, size).
+	 *     @type array<int,array<string,mixed>> $skipped Skipped (zip_path, size, reason).
+	 *     @type int                            $bytes   Total bytes of kept entries.
+	 * }
+	 */
+	public static function plan_zip_entries( array $candidates, array $exclude, int $max_file, int $max_total ): array {
+		$entries = array();
+		$skipped = array();
+		$total   = 0;
+
+		foreach ( $candidates as $c ) {
+			$zip_path  = (string) ( $c['zip_path'] ?? '' );
+			$size      = (int) ( $c['size'] ?? 0 );
+			$is_upload = ! empty( $c['is_upload'] );
+
+			if ( '' === $zip_path ) {
+				continue;
+			}
+
+			if ( $is_upload ) {
+				// Exclude patterns are matched against the upload-relative path
+				// (the zip path minus the leading "uploads/").
+				$rel = preg_replace( '#^uploads/#', '', $zip_path );
+				if ( Settings::path_excluded( (string) $rel, $exclude ) ) {
+					$skipped[] = array( 'zip_path' => $zip_path, 'size' => $size, 'reason' => 'excluded' );
+					continue;
+				}
+				if ( $max_file > 0 && $size > $max_file ) {
+					$skipped[] = array( 'zip_path' => $zip_path, 'size' => $size, 'reason' => 'too_large' );
+					continue;
+				}
+				if ( $max_total > 0 && ( $total + $size ) > $max_total ) {
+					$skipped[] = array( 'zip_path' => $zip_path, 'size' => $size, 'reason' => 'total_cap' );
+					continue;
+				}
+			}
+
+			$entries[] = array(
+				'zip_path' => $zip_path,
+				'abs'      => (string) ( $c['abs'] ?? '' ),
+				'size'     => $size,
+			);
+			$total += $size;
+		}
+
+		return array(
+			'entries' => $entries,
+			'skipped' => $skipped,
+			'bytes'   => $total,
+		);
+	}
+
+	/**
+	 * Build a .zip archive at $zip_path from a planned entry list. Each entry is
+	 * { zip_path, abs }. Returns true on success. Fails closed (false) if
+	 * ZipArchive is unavailable or any add/open/close step fails.
+	 *
+	 * @param string                         $zip_path Absolute output path.
+	 * @param array<int,array<string,mixed>> $entries  Planned entries.
+	 * @return bool
+	 */
+	public function build_zip( string $zip_path, array $entries ): bool {
+		if ( ! self::zip_available() ) {
+			return false;
+		}
+		$dir = dirname( $zip_path );
+		if ( ! is_dir( $dir ) ) {
+			$this->ensure_writable_dir( $dir );
+		}
+		if ( file_exists( $zip_path ) ) {
+			@unlink( $zip_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+		}
+
+		$zip = new \ZipArchive();
+		if ( true !== $zip->open( $zip_path, \ZipArchive::CREATE | \ZipArchive::OVERWRITE ) ) {
+			return false;
+		}
+		foreach ( $entries as $entry ) {
+			$abs      = (string) ( $entry['abs'] ?? '' );
+			$zip_name = (string) ( $entry['zip_path'] ?? '' );
+			if ( '' === $abs || '' === $zip_name || ! is_file( $abs ) ) {
+				continue;
+			}
+			if ( ! $zip->addFile( $abs, $zip_name ) ) {
+				$zip->close();
+				@unlink( $zip_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+				return false;
+			}
+		}
+		if ( ! $zip->close() ) {
+			return false;
+		}
+		return is_file( $zip_path );
+	}
+
+	/**
+	 * sha256 of a file's contents, or null if unreadable. Streams the file so it
+	 * works on large archives without loading them into memory.
+	 *
+	 * @param string $path Absolute file path.
+	 * @return string|null Lowercase hex digest, or null.
+	 */
+	public static function file_sha256( string $path ) {
+		if ( ! is_file( $path ) || ! is_readable( $path ) ) {
+			return null;
+		}
+		$hash = hash_file( 'sha256', $path );
+		return false === $hash ? null : $hash;
+	}
+
+	/**
+	 * Verify a backup's recorded checksums against the files on disk. Returns one
+	 * of: 'ok' (all recorded checksums match), 'modified' (a mismatch), 'missing'
+	 * (a checksummed file is gone), or 'unknown' (no checksums recorded — e.g. a
+	 * pre-0.2.0 backup).
+	 *
+	 * @param string               $name Backup directory name.
+	 * @param array<string,string> $checksums Map of relative file => sha256.
+	 * @return string
+	 */
+	public function verify_integrity( string $name, array $checksums ): string {
+		if ( empty( $checksums ) ) {
+			return 'unknown';
+		}
+		if ( ! self::is_valid_dir_name( $name ) ) {
+			return 'missing';
+		}
+		$dir = $this->base_dir() . '/' . $name;
+		foreach ( $checksums as $rel => $expected ) {
+			$rel = (string) $rel;
+			// Defensive: never let a checksum key escape the backup dir.
+			if ( '' === $rel || false !== strpos( $rel, '..' ) || 0 === strpos( $rel, '/' ) ) {
+				return 'modified';
+			}
+			$path = $dir . '/' . $rel;
+			if ( ! is_file( $path ) ) {
+				return 'missing';
+			}
+			$actual = self::file_sha256( $path );
+			if ( null === $actual || ! hash_equals( (string) $expected, $actual ) ) {
+				return 'modified';
+			}
+		}
+		return 'ok';
+	}
+
+	/**
+	 * Ensure a directory exists (create recursively). Small wrapper so callers
+	 * outside WP test contexts still work.
+	 *
+	 * @param string $dir Absolute directory.
+	 * @return bool
+	 */
+	private function ensure_writable_dir( string $dir ): bool {
+		if ( is_dir( $dir ) ) {
+			return true;
+		}
+		if ( function_exists( 'wp_mkdir_p' ) ) {
+			return (bool) wp_mkdir_p( $dir );
+		}
+		return @mkdir( $dir, 0755, true ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
 	}
 
 	// ---------------------------------------------------------------------

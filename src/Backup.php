@@ -17,6 +17,7 @@ class Backup {
 	const ACTION_RUN      = 'inklura_backups_run_now';
 	const ACTION_DELETE   = 'inklura_backups_delete';
 	const ACTION_DOWNLOAD = 'inklura_backups_download';
+	const ACTION_RESTORE  = 'inklura_backups_restore';
 	const QUEUE_NAME      = 'inklura-backups';
 
 	/** @var Settings */
@@ -56,6 +57,7 @@ class Backup {
 		add_action( 'admin_post_' . self::ACTION_RUN, array( $this, 'handle_run_now' ) );
 		add_action( 'admin_post_' . self::ACTION_DELETE, array( $this, 'handle_delete' ) );
 		add_action( 'admin_post_' . self::ACTION_DOWNLOAD, array( $this, 'handle_download' ) );
+		add_action( 'admin_post_' . self::ACTION_RESTORE, array( $this, 'handle_restore' ) );
 	}
 
 	public function store(): Store {
@@ -135,6 +137,174 @@ class Backup {
 	}
 
 	// ---------------------------------------------------------------------
+	// Notifications
+	// ---------------------------------------------------------------------
+
+	/**
+	 * Email a success notification (no-op when notifications are off or no
+	 * recipient is configured).
+	 *
+	 * @param array<string,mixed> $result Backup result record.
+	 */
+	private function notify_success( array $result ): void {
+		if ( ! $this->settings->notify_enabled() ) {
+			return;
+		}
+		$site    = $this->site_label();
+		$name    = isset( $result['name'] ) ? (string) $result['name'] : '';
+		$counts  = isset( $result['counts'] ) && is_array( $result['counts'] ) ? $result['counts'] : array();
+		$media   = isset( $result['media'] ) ? (int) $result['media'] : 0;
+		$archive = isset( $result['archive'] ) && is_array( $result['archive'] ) ? $result['archive'] : array();
+
+		/* translators: %s: site name/url. */
+		$subject = sprintf( __( '[Inklura Backups] Backup completed — %s', 'inklura-backups' ), $site );
+
+		$lines   = array();
+		$lines[] = __( 'A backup completed successfully.', 'inklura-backups' );
+		$lines[] = '';
+		/* translators: %s: site name/url. */
+		$lines[] = sprintf( __( 'Site: %s', 'inklura-backups' ), $site );
+		/* translators: %s: backup directory name. */
+		$lines[] = sprintf( __( 'Backup: %s', 'inklura-backups' ), $name );
+		foreach ( $counts as $type => $n ) {
+			$lines[] = sprintf( '%s: %d', (string) $type, (int) $n );
+		}
+		/* translators: %d: number of media files inventoried. */
+		$lines[] = sprintf( __( 'Media files inventoried: %d', 'inklura-backups' ), $media );
+		if ( ! empty( $archive['built'] ) ) {
+			$size_h  = function_exists( 'size_format' ) ? size_format( (int) $archive['size'], 1 ) : (string) (int) $archive['size'] . ' B';
+			/* translators: 1: archive size (human), 2: number of entries, 3: number skipped. */
+			$lines[] = sprintf( __( 'Archive: %1$s (%2$d entries, %3$d skipped)', 'inklura-backups' ), $size_h, (int) $archive['entries'], (int) $archive['skipped'] );
+		} elseif ( isset( $archive['reason'] ) && 'disabled' !== $archive['reason'] ) {
+			/* translators: %s: machine reason the archive was not built. */
+			$lines[] = sprintf( __( 'Archive: not built (%s)', 'inklura-backups' ), (string) $archive['reason'] );
+		}
+
+		$this->send_notification( $subject, implode( "\n", $lines ), true, $result );
+	}
+
+	/**
+	 * Email a failure notification (no-op when notifications are off).
+	 *
+	 * @param \WP_Error $error The failure.
+	 */
+	private function notify_failure( $error ): void {
+		if ( ! $this->settings->notify_enabled() ) {
+			return;
+		}
+		$site = $this->site_label();
+		$msg  = is_wp_error( $error ) ? $error->get_error_message() : __( 'Unknown error.', 'inklura-backups' );
+
+		/* translators: %s: site name/url. */
+		$subject = sprintf( __( '[Inklura Backups] Backup FAILED — %s', 'inklura-backups' ), $site );
+		$body    = __( 'A backup run failed.', 'inklura-backups' ) . "\n\n"
+			/* translators: %s: site name/url. */
+			. sprintf( __( 'Site: %s', 'inklura-backups' ), $site ) . "\n"
+			/* translators: %s: error message. */
+			. sprintf( __( 'Error: %s', 'inklura-backups' ), $msg );
+
+		$this->send_notification( $subject, $body, false, array( 'error' => $msg ) );
+	}
+
+	/**
+	 * Send a completion notification: prefer the bext mail path over loopback,
+	 * fall back to wp_mail(). Both paths are best-effort and never raise.
+	 *
+	 * @param string              $subject Subject line.
+	 * @param string              $body    Plain-text body.
+	 * @param bool                $success Whether this is a success notice.
+	 * @param array<string,mixed> $context Extra context for the bext payload.
+	 */
+	private function send_notification( string $subject, string $body, bool $success, array $context = array() ): void {
+		$to = $this->settings->notify_email();
+		if ( '' === $to ) {
+			return;
+		}
+
+		/**
+		 * Filter the notification recipient.
+		 *
+		 * @param string $to      Recipient email.
+		 * @param bool   $success Whether this is a success notice.
+		 */
+		$to = (string) apply_filters( 'inklura/backups/notify_email', $to, $success );
+		if ( '' === $to ) {
+			return;
+		}
+
+		if ( $this->try_bext_mail( $to, $subject, $body, $success, $context ) ) {
+			return;
+		}
+
+		if ( function_exists( 'wp_mail' ) ) {
+			wp_mail( $to, $subject, $body );
+		}
+	}
+
+	/**
+	 * Best-effort send through the bext mail SDK over loopback. Returns true if
+	 * accepted (so wp_mail is skipped). Fails closed on any error.
+	 *
+	 * @param string              $to      Recipient.
+	 * @param string              $subject Subject.
+	 * @param string              $body    Body.
+	 * @param bool                $success Whether this is a success notice.
+	 * @param array<string,mixed> $context Extra context.
+	 * @return bool
+	 */
+	private function try_bext_mail( string $to, string $subject, string $body, bool $success, array $context ): bool {
+		/**
+		 * Opt-out switch for the bext mail path (forces wp_mail). Defaults true
+		 * (try bext first) only when wp_remote_post is available.
+		 *
+		 * @param bool $enabled Whether to attempt the bext mail path.
+		 */
+		$enabled = (bool) apply_filters( 'inklura/backups/use_bext_mail', function_exists( 'wp_remote_post' ) );
+		if ( ! $enabled || ! function_exists( 'wp_remote_post' ) ) {
+			return false;
+		}
+
+		$payload = wp_json_encode(
+			array(
+				'to'      => $to,
+				'subject' => $subject,
+				'text'    => $body,
+				'tags'    => array( 'inklura-backups', $success ? 'success' : 'failure' ),
+				'context' => $context,
+			)
+		);
+
+		$res = wp_remote_post(
+			'http://127.0.0.1/__bext/sdk/email/send',
+			array(
+				'timeout'  => 5,
+				'blocking' => true,
+				'headers'  => array(
+					'Content-Type'  => 'application/json',
+					'Accept'        => 'application/json',
+					'X-Bext-App-Id' => $this->app_id(),
+				),
+				'body'     => $payload,
+			)
+		);
+		if ( is_wp_error( $res ) ) {
+			return false;
+		}
+		$code = (int) wp_remote_retrieve_response_code( $res );
+		return $code >= 200 && $code < 300;
+	}
+
+	/** A short human label for the current site (name + host). */
+	private function site_label(): string {
+		$name = function_exists( 'get_bloginfo' ) ? (string) get_bloginfo( 'name' ) : '';
+		$host = (string) wp_parse_url( home_url( '/' ), PHP_URL_HOST );
+		if ( '' !== $name && '' !== $host ) {
+			return $name . ' (' . $host . ')';
+		}
+		return '' !== $name ? $name : ( '' !== $host ? $host : home_url( '/' ) );
+	}
+
+	// ---------------------------------------------------------------------
 	// The export
 	// ---------------------------------------------------------------------
 
@@ -146,7 +316,9 @@ class Backup {
 	 */
 	public function run() {
 		if ( ! $this->store->ensure_dir() ) {
-			return new \WP_Error( 'inklura_backups_dir', __( 'Could not create the backups directory.', 'inklura-backups' ) );
+			$err = new \WP_Error( 'inklura_backups_dir', __( 'Could not create the backups directory.', 'inklura-backups' ) );
+			$this->notify_failure( $err );
+			return $err;
 		}
 
 		$name = Store::dir_name();
@@ -159,41 +331,55 @@ class Backup {
 		}
 
 		if ( ! wp_mkdir_p( $dir ) ) {
-			return new \WP_Error( 'inklura_backups_mkdir', __( 'Could not create the backup subdirectory.', 'inklura-backups' ) );
+			$err = new \WP_Error( 'inklura_backups_mkdir', __( 'Could not create the backup subdirectory.', 'inklura-backups' ) );
+			$this->notify_failure( $err );
+			return $err;
 		}
 		$this->store->write_guards( $dir, false );
 
 		$post_types = $this->settings->export_post_types();
 
 		// (a) Content export (WXR).
-		$xml    = $this->generate_wxr( $post_types );
+		$xml = $this->generate_wxr( $post_types );
 		$this->store->write_file( $dir . '/content.xml', $xml );
 
 		// (b) Media manifest.
-		$manifest    = array( 'generated' => false, 'files' => array(), 'total_files' => 0, 'total_bytes' => 0 );
+		$manifest = array( 'generated' => false, 'files' => array(), 'total_files' => 0, 'total_bytes' => 0 );
 		if ( $this->settings->include_media_manifest() ) {
 			$manifest = $this->generate_media_manifest();
 			$this->store->write_file( $dir . '/media-manifest.json', wp_json_encode( $manifest ) );
 		}
 
-		// (c) meta.json summary.
+		// (c) Single .zip archive (content + JSON + optionally upload files).
+		$archive = $this->build_archive( $dir, $manifest );
+
+		// (d) Checksums of the durable files (meta.json excludes itself — it's
+		//     written last and would otherwise checksum a moving target).
+		$checksums = $this->compute_checksums( $dir );
+
+		// (e) meta.json summary.
 		$counts = $this->count_posts( $post_types );
 		$meta   = array(
-			'plugin'       => 'inklura-backups',
-			'version'      => defined( 'INKLURA_BACKUPS_VERSION' ) ? INKLURA_BACKUPS_VERSION : '0.0.0',
-			'name'         => $name,
-			'created_gmt'  => gmdate( 'c' ),
-			'site_url'     => home_url( '/' ),
-			'blog_id'      => function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0,
-			'is_multisite' => is_multisite(),
-			'post_types'   => $post_types,
-			'counts'       => $counts,
-			'media_files'  => (int) $manifest['total_files'],
-			'media_bytes'  => (int) $manifest['total_bytes'],
-			'includes'     => array(
-				'posts'          => $this->settings->include_posts(),
-				'pages'          => $this->settings->include_pages(),
-				'media_manifest' => $this->settings->include_media_manifest(),
+			'plugin'        => 'inklura-backups',
+			'version'       => defined( 'INKLURA_BACKUPS_VERSION' ) ? INKLURA_BACKUPS_VERSION : '0.0.0',
+			'name'          => $name,
+			'created_gmt'   => gmdate( 'c' ),
+			'site_url'      => home_url( '/' ),
+			'blog_id'       => function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 0,
+			'is_multisite'  => is_multisite(),
+			'post_types'    => $post_types,
+			'counts'        => $counts,
+			'media_files'   => (int) $manifest['total_files'],
+			'media_bytes'   => (int) $manifest['total_bytes'],
+			'archive'       => $archive,
+			'checksums'     => $checksums,
+			'checksum_algo' => 'sha256',
+			'includes'      => array(
+				'posts'           => $this->settings->include_posts(),
+				'pages'           => $this->settings->include_pages(),
+				'media_manifest'  => $this->settings->include_media_manifest(),
+				'archive'         => (bool) $archive['built'],
+				'archive_uploads' => $this->settings->zip_include_uploads(),
 			),
 		);
 		$this->store->write_file( $dir . '/meta.json', wp_json_encode( $meta ) );
@@ -202,11 +388,12 @@ class Backup {
 		$pruned = $this->store->prune();
 
 		$result = array(
-			'name'   => $name,
-			'path'   => $dir,
-			'counts' => $counts,
-			'media'  => (int) $manifest['total_files'],
-			'pruned' => $pruned,
+			'name'    => $name,
+			'path'    => $dir,
+			'counts'  => $counts,
+			'media'   => (int) $manifest['total_files'],
+			'archive' => $archive,
+			'pruned'  => $pruned,
 		);
 
 		/**
@@ -216,7 +403,120 @@ class Backup {
 		 */
 		do_action( 'inklura/backups/completed', $result );
 
+		$this->notify_success( $result );
+
 		return $result;
+	}
+
+	/**
+	 * Build the single .zip archive for a backup directory. Always packages the
+	 * content.xml + JSON metadata; optionally also the actual upload files (subject
+	 * to the exclude patterns and the per-file / total size caps). Fails gracefully
+	 * (records built=false, reason) if ZipArchive is unavailable or the build
+	 * fails — the per-file backup remains fully usable.
+	 *
+	 * @param string              $dir      Backup directory (absolute).
+	 * @param array<string,mixed> $manifest Media manifest (for upload file list).
+	 * @return array<string,mixed> { built, reason, size, entries, skipped, includes_uploads }
+	 */
+	private function build_archive( string $dir, array $manifest ): array {
+		$out = array(
+			'built'            => false,
+			'reason'           => '',
+			'size'             => 0,
+			'entries'          => 0,
+			'skipped'          => 0,
+			'includes_uploads' => false,
+		);
+
+		if ( ! $this->settings->zip_archive() ) {
+			$out['reason'] = 'disabled';
+			return $out;
+		}
+		if ( ! Store::zip_available() ) {
+			$out['reason'] = 'no_ziparchive';
+			return $out;
+		}
+
+		// Candidate entries: always the metadata files present in the dir.
+		$candidates = array();
+		foreach ( array( 'content.xml', 'media-manifest.json' ) as $meta_file ) {
+			$abs = $dir . '/' . $meta_file;
+			if ( is_file( $abs ) ) {
+				$candidates[] = array(
+					'zip_path'  => $meta_file,
+					'abs'       => $abs,
+					'size'      => (int) filesize( $abs ),
+					'is_upload' => false,
+				);
+			}
+		}
+
+		$include_uploads = $this->settings->zip_include_uploads();
+		if ( $include_uploads && ! empty( $manifest['generated'] ) && ! empty( $manifest['files'] ) ) {
+			$basedir = isset( $manifest['basedir'] ) ? untrailingslashit( (string) $manifest['basedir'] ) : '';
+			if ( '' !== $basedir ) {
+				foreach ( (array) $manifest['files'] as $f ) {
+					$rel = isset( $f['path'] ) ? (string) $f['path'] : '';
+					if ( '' === $rel ) {
+						continue;
+					}
+					$abs = $basedir . '/' . $rel;
+					if ( ! is_file( $abs ) ) {
+						continue;
+					}
+					$candidates[] = array(
+						'zip_path'  => 'uploads/' . $rel,
+						'abs'       => $abs,
+						'size'      => isset( $f['size'] ) ? (int) $f['size'] : (int) filesize( $abs ),
+						'is_upload' => true,
+					);
+				}
+			}
+		}
+
+		$plan = Store::plan_zip_entries(
+			$candidates,
+			$this->settings->uploads_exclude_patterns(),
+			$this->settings->zip_max_file_bytes(),
+			$this->settings->zip_max_total_bytes()
+		);
+
+		$zip_path = $dir . '/' . Store::ARCHIVE;
+		if ( ! $this->store->build_zip( $zip_path, $plan['entries'] ) ) {
+			$out['reason'] = 'build_failed';
+			return $out;
+		}
+
+		$out['built']            = true;
+		$out['reason']           = 'ok';
+		$out['size']             = is_file( $zip_path ) ? (int) filesize( $zip_path ) : 0;
+		$out['entries']          = count( $plan['entries'] );
+		$out['skipped']          = count( $plan['skipped'] );
+		$out['includes_uploads'] = $include_uploads;
+		return $out;
+	}
+
+	/**
+	 * sha256 the durable backup files (content.xml, the manifest, and the archive
+	 * when present). meta.json is deliberately excluded — it's written after this
+	 * and carries these very checksums.
+	 *
+	 * @param string $dir Backup directory (absolute).
+	 * @return array<string,string> Map of relative file => sha256 hex.
+	 */
+	private function compute_checksums( string $dir ): array {
+		$checksums = array();
+		foreach ( array( 'content.xml', 'media-manifest.json', Store::ARCHIVE ) as $rel ) {
+			$abs = $dir . '/' . $rel;
+			if ( is_file( $abs ) ) {
+				$hash = Store::file_sha256( $abs );
+				if ( null !== $hash ) {
+					$checksums[ $rel ] = $hash;
+				}
+			}
+		}
+		return $checksums;
 	}
 
 	/**
@@ -408,10 +708,12 @@ class Backup {
 	 * @return array<string,mixed>
 	 */
 	public function generate_media_manifest(): array {
-		$uploads = wp_get_upload_dir();
-		$basedir = isset( $uploads['basedir'] ) ? untrailingslashit( (string) $uploads['basedir'] ) : '';
-		$files   = array();
-		$bytes   = 0;
+		$uploads  = wp_get_upload_dir();
+		$basedir  = isset( $uploads['basedir'] ) ? untrailingslashit( (string) $uploads['basedir'] ) : '';
+		$exclude  = $this->settings->uploads_exclude_patterns();
+		$files    = array();
+		$excluded = 0;
+		$bytes    = 0;
 
 		if ( '' !== $basedir && is_dir( $basedir ) ) {
 			$skip_prefix = $basedir . '/' . Store::SUBDIR;
@@ -428,10 +730,17 @@ class Backup {
 				if ( 0 === strpos( $abs, $skip_prefix ) ) {
 					continue;
 				}
-				$rel    = ltrim( substr( $abs, strlen( $basedir ) ), '/\\' );
-				$rel    = str_replace( '\\', '/', $rel );
-				$size   = (int) $fileinfo->getSize();
-				$bytes += $size;
+				$rel = ltrim( substr( $abs, strlen( $basedir ) ), '/\\' );
+				$rel = str_replace( '\\', '/', $rel );
+
+				// Honor exclude patterns (matched against the upload-relative path).
+				if ( ! empty( $exclude ) && Settings::path_excluded( $rel, $exclude ) ) {
+					++$excluded;
+					continue;
+				}
+
+				$size    = (int) $fileinfo->getSize();
+				$bytes  += $size;
 				$files[] = array(
 					'path'  => $rel,
 					'size'  => $size,
@@ -448,13 +757,15 @@ class Backup {
 		}
 
 		return array(
-			'generated'   => true,
-			'basedir'     => $basedir,
-			'baseurl'     => isset( $uploads['baseurl'] ) ? (string) $uploads['baseurl'] : '',
-			'created_gmt' => gmdate( 'c' ),
-			'total_files' => count( $files ),
-			'total_bytes' => $bytes,
-			'files'       => $files,
+			'generated'      => true,
+			'basedir'        => $basedir,
+			'baseurl'        => isset( $uploads['baseurl'] ) ? (string) $uploads['baseurl'] : '',
+			'created_gmt'    => gmdate( 'c' ),
+			'total_files'    => count( $files ),
+			'total_bytes'    => $bytes,
+			'excluded_files' => $excluded,
+			'exclude'        => $exclude,
+			'files'          => $files,
 		);
 	}
 
@@ -502,7 +813,8 @@ class Backup {
 			wp_die( esc_html__( 'Backup file not found.', 'inklura-backups' ), 404 );
 		}
 
-		$mime     = 'media-manifest.json' === $file || 'meta.json' === $file ? 'application/json' : 'application/xml';
+		$mime = self::download_mime( $file );
+
 		$download = $name . '-' . $file;
 
 		nocache_headers();
@@ -514,6 +826,115 @@ class Backup {
 		// Stream the file. readfile is appropriate for a download endpoint.
 		readfile( $path ); // phpcs:ignore WordPress.WP.AlternativeFunctions
 		exit;
+	}
+
+	/**
+	 * Content-Type for a whitelisted backup file. Pure + testable.
+	 *
+	 * @param string $file File name (already validated by Store).
+	 * @return string MIME type.
+	 */
+	public static function download_mime( string $file ): string {
+		if ( Store::ARCHIVE === $file ) {
+			return 'application/zip';
+		}
+		if ( 'media-manifest.json' === $file || 'meta.json' === $file ) {
+			return 'application/json';
+		}
+		return 'application/xml';
+	}
+
+	/**
+	 * Restore a backup's content (re-import the WXR). Behind a strong confirmation
+	 * (typed phrase) + capability + nonce. Media files are NOT restored — they are
+	 * best-effort referenced from the live uploads; attachments in the WXR are
+	 * skipped (fetch_attachments=false) so we never pull remote files. This is a
+	 * content recovery, not a full site restore.
+	 */
+	public function handle_restore(): void {
+		if ( ! current_user_can( 'import' ) && ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to restore backups.', 'inklura-backups' ), 403 );
+		}
+		check_admin_referer( self::ACTION_RESTORE );
+
+		$name    = isset( $_POST['backup'] ) ? sanitize_file_name( wp_unslash( $_POST['backup'] ) ) : '';
+		$confirm = isset( $_POST['confirm'] ) ? sanitize_text_field( wp_unslash( $_POST['confirm'] ) ) : '';
+
+		if ( 'RESTORE' !== $confirm ) {
+			$this->redirect_back( 'error', __( 'Restore not confirmed. Type RESTORE to proceed.', 'inklura-backups' ) );
+		}
+
+		$xml_path = $this->store->download_path( $name, 'content.xml' );
+		if ( null === $xml_path ) {
+			$this->redirect_back( 'error', __( 'Backup content.xml not found.', 'inklura-backups' ) );
+		}
+
+		$result = $this->restore_wxr( (string) $xml_path );
+		if ( is_wp_error( $result ) ) {
+			$this->redirect_back( 'error', $result->get_error_message() );
+		}
+		$this->redirect_back( 'restored', $name );
+	}
+
+	/**
+	 * Re-import a WXR file via WordPress's WXR importer. Media is best-effort: we
+	 * pass fetch_attachments=false so no remote files are pulled (content only).
+	 *
+	 * @param string $xml_path Absolute path to a validated content.xml.
+	 * @return true|\WP_Error
+	 */
+	public function restore_wxr( string $xml_path ) {
+		if ( ! is_file( $xml_path ) || ! is_readable( $xml_path ) ) {
+			return new \WP_Error( 'inklura_backups_restore_file', __( 'Backup file is unreadable.', 'inklura-backups' ) );
+		}
+
+		// The WXR importer lives in the importer plugin; WP core ships WP_Import in
+		// wordpress-importer. Load it if present, otherwise report a clear error.
+		$importer_class = '\WP_Import';
+		if ( ! class_exists( $importer_class ) ) {
+			$candidates = array();
+			if ( defined( 'WP_PLUGIN_DIR' ) ) {
+				$candidates[] = WP_PLUGIN_DIR . '/wordpress-importer/wordpress-importer.php';
+			}
+			foreach ( $candidates as $candidate ) {
+				if ( is_readable( $candidate ) ) {
+					require_once $candidate;
+					break;
+				}
+			}
+		}
+		if ( ! class_exists( $importer_class ) ) {
+			return new \WP_Error(
+				'inklura_backups_no_importer',
+				__( 'The WordPress Importer plugin is required to restore. Install/activate "WordPress Importer", then retry.', 'inklura-backups' )
+			);
+		}
+
+		// Pull required core importer deps.
+		if ( defined( 'ABSPATH' ) ) {
+			$dep = ABSPATH . 'wp-admin/includes/import.php';
+			if ( is_readable( $dep ) ) {
+				require_once $dep;
+			}
+		}
+
+		$importer = new $importer_class();
+		// Content-only restore: do not fetch remote attachments.
+		$importer->fetch_attachments = false;
+
+		// WP_Import::import() echoes a progress report; capture and discard it.
+		ob_start();
+		$importer->import( $xml_path );
+		ob_end_clean();
+
+		/**
+		 * Fires after a restore (re-import) completes.
+		 *
+		 * @param string $xml_path The imported WXR path.
+		 */
+		do_action( 'inklura/backups/restored', $xml_path );
+
+		return true;
 	}
 
 	/**
@@ -531,7 +952,7 @@ class Backup {
 	/**
 	 * Redirect back to the admin page with a status message.
 	 *
-	 * @param string $status One of created|deleted|error.
+	 * @param string $status One of created|deleted|restored|error.
 	 * @param string $detail Extra detail (backup name or error text).
 	 */
 	private function redirect_back( string $status, string $detail = '' ): void {

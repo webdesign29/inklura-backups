@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       Inklura Backups
  * Plugin URI:        https://github.com/webdesign29/inklura-backups
- * Description:        Scheduled and on-demand content backups for WordPress: a WXR export of posts &amp; pages plus a manifest of the uploads directory, written to a protected folder, with retention pruning, an admin UI (download/delete), and multisite-safe per-blog backups.
- * Version:           0.1.0
+ * Description:        Scheduled and on-demand content backups for WordPress: a WXR export of posts &amp; pages plus a manifest of the uploads directory, packaged as a single integrity-checked .zip, written to a protected folder, with retention pruning, email notifications, exclude patterns, restore, an admin UI (download/restore/delete), and multisite-safe per-blog backups.
+ * Version:           0.2.0
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            webdesign29
@@ -25,7 +25,7 @@ if ( defined( 'INKLURA_BACKUPS_VERSION' ) ) {
 	return;
 }
 
-define( 'INKLURA_BACKUPS_VERSION', '0.1.0' );
+define( 'INKLURA_BACKUPS_VERSION', '0.2.0' );
 define( 'INKLURA_BACKUPS_FILE', __FILE__ );
 define( 'INKLURA_BACKUPS_DIR', __DIR__ );
 

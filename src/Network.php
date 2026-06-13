@@ -57,6 +57,13 @@ class Network {
 			'include_pages'          => ! empty( $_POST['include_pages'] ),
 			'include_media_manifest' => ! empty( $_POST['include_media_manifest'] ),
 			'use_queue'              => ! empty( $_POST['use_queue'] ),
+			'zip_archive'            => ! empty( $_POST['zip_archive'] ),
+			'zip_include_uploads'    => ! empty( $_POST['zip_include_uploads'] ),
+			'zip_max_file_mb'        => isset( $_POST['zip_max_file_mb'] ) ? (int) $_POST['zip_max_file_mb'] : 64,
+			'zip_max_total_mb'       => isset( $_POST['zip_max_total_mb'] ) ? (int) $_POST['zip_max_total_mb'] : 512,
+			'uploads_exclude'        => isset( $_POST['uploads_exclude'] ) ? sanitize_textarea_field( wp_unslash( $_POST['uploads_exclude'] ) ) : '',
+			'notify_enabled'         => ! empty( $_POST['notify_enabled'] ),
+			'notify_email'           => isset( $_POST['notify_email'] ) ? sanitize_text_field( wp_unslash( $_POST['notify_email'] ) ) : '',
 		);
 		$this->settings->save_network( $raw );
 
@@ -118,6 +125,25 @@ class Network {
 		echo '<label><input type="checkbox" name="include_posts" value="1"' . checked( (bool) $get( 'include_posts' ), true, false ) . ' /> ' . esc_html__( 'Posts', 'inklura-backups' ) . '</label><br/>';
 		echo '<label><input type="checkbox" name="include_pages" value="1"' . checked( (bool) $get( 'include_pages' ), true, false ) . ' /> ' . esc_html__( 'Pages', 'inklura-backups' ) . '</label><br/>';
 		echo '<label><input type="checkbox" name="include_media_manifest" value="1"' . checked( (bool) $get( 'include_media_manifest' ), true, false ) . ' /> ' . esc_html__( 'Uploads manifest', 'inklura-backups' ) . '</label>';
+		echo '</fieldset></td></tr>';
+
+		echo '<tr><th scope="row">' . esc_html__( 'Archive (.zip)', 'inklura-backups' ) . '</th><td><fieldset>';
+		echo '<label><input type="checkbox" name="zip_archive" value="1"' . checked( (bool) $get( 'zip_archive' ), true, false ) . ' /> ' . esc_html__( 'Package each backup as a single .zip.', 'inklura-backups' ) . '</label><br/>';
+		echo '<label><input type="checkbox" name="zip_include_uploads" value="1"' . checked( (bool) $get( 'zip_include_uploads' ), true, false ) . ' /> ' . esc_html__( 'Also include the actual upload files in the .zip.', 'inklura-backups' ) . '</label>';
+		echo '<p class="description">';
+		echo esc_html__( 'Max per-file (MB):', 'inklura-backups' ) . ' <input type="number" min="0" max="4096" name="zip_max_file_mb" value="' . esc_attr( (string) (int) $get( 'zip_max_file_mb' ) ) . '" class="small-text" /> ';
+		echo esc_html__( 'Max total uploads (MB):', 'inklura-backups' ) . ' <input type="number" min="0" max="51200" name="zip_max_total_mb" value="' . esc_attr( (string) (int) $get( 'zip_max_total_mb' ) ) . '" class="small-text" />';
+		echo '</p>';
+		echo '</fieldset></td></tr>';
+
+		echo '<tr><th scope="row"><label for="inklura-net-exclude">' . esc_html__( 'Exclude from uploads', 'inklura-backups' ) . '</label></th><td>';
+		echo '<textarea name="uploads_exclude" id="inklura-net-exclude" rows="3" class="large-text code">' . esc_textarea( (string) $get( 'uploads_exclude' ) ) . '</textarea>';
+		echo '<p class="description">' . esc_html__( 'One glob pattern per line (e.g. "cache/*", "*.log").', 'inklura-backups' ) . '</p>';
+		echo '</td></tr>';
+
+		echo '<tr><th scope="row">' . esc_html__( 'Email notifications', 'inklura-backups' ) . '</th><td><fieldset>';
+		echo '<label><input type="checkbox" name="notify_enabled" value="1"' . checked( (bool) $get( 'notify_enabled' ), true, false ) . ' /> ' . esc_html__( 'Email on backup completion (success and failure).', 'inklura-backups' ) . '</label><br/>';
+		echo '<label>' . esc_html__( 'Recipient:', 'inklura-backups' ) . ' <input type="email" name="notify_email" value="' . esc_attr( (string) $get( 'notify_email' ) ) . '" class="regular-text" /></label>';
 		echo '</fieldset></td></tr>';
 
 		echo '<tr><th scope="row">' . esc_html__( 'Advanced', 'inklura-backups' ) . '</th><td><fieldset>';
